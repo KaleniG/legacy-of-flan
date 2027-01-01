@@ -31,13 +31,17 @@ WINE="${WINE:-wine}"
 WINESERVER="${WINESERVER:-wineserver}"
 export WINE WINESERVER
 
+window="" # the size of the small window; empty: full screen
+frame="${LEGACYOFFLAN_FRAME:-$data/frame.so}" # changes the frame of that window, see frame.c
 cover="${LEGACYOFFLAN_COVER:-$data/cover}" # keeps the screen black while the game starts, see cover.c
 
 usage() {
   cat <<'USAGE'
 Usage: legacy-of-flan [command]
 
-  play               start the game (default)
+  choose             ask whether to start it in full screen or in a window (default)
+  play               start it in full screen
+  window [SIZE]      start it in a window; SIZE is 1200x900 if you don't say
   install [FILE]     set everything up; FILE is "Legacy of Flan.7z",
                      or a folder with the files that are in it
   menu               add the game to your app menu (not needed on NixOS)
@@ -122,10 +126,13 @@ wine_settings() {
   local file="$data/settings.reg" wanted
   # With EmulateModeset, Wine enlarges the picture of games that want a small screen, instead
   # of changing the resolution of the real one (Wine 10 and newer).
+  # Without GrabPointer, the mouse stays free. Otherwise, Wine keeps it inside the game's picture, and
+  # in the small window, the button that closes it is out of reach.
   wanted='REGEDIT4
 
 [HKEY_CURRENT_USER\Software\Wine\X11 Driver]
 "EmulateModeset"="Y"
+"GrabPointer"="N"
 
 [HKEY_CURRENT_USER\Software\Wine\WineDbg]
 "ShowCrashDialog"=dword:00000000'
@@ -153,6 +160,9 @@ cmd_install() {
   fi
   check_files "$from"
   make_prefix
+  if [ ! -f "$frame" ] && command -v gcc >/dev/null; then
+    gcc -O2 -shared -fPIC -o "$frame" "$here/frame.c" -ldl 2>/dev/null || echo "Note: frame.c could not be compiled, so the small window will not have the game's name." >&2
+  fi
   if [ ! -x "$cover" ] && command -v gcc >/dev/null; then
     gcc -O2 -o "$cover" "$here/cover.c" -lX11 -lXrandr 2>/dev/null || echo "Note: cover.c could not be compiled, so the screen flickers while the game starts." >&2
   fi
@@ -196,6 +206,33 @@ start_screen() { # sets DISPLAY, screen_pid, and the size of that screen
   unset XAUTHORITY
 }
 
+# For the small window, the game gets an X server of its own, which is that window. The game
+# switches it to a small screen, and Wine enlarges the picture to exactly the size of the window.
+start_window() { # sets DISPLAY and screen_pid
+  local number preload=""
+  if [ -z "${WAYLAND_DISPLAY:-}" ]; then die "the small window needs a desktop with Wayland"; fi
+  need Xwayland
+  # Whatever is left of Wine from the last game would still use the other screen
+  "$WINESERVER" -k 9>&- || true
+  # LD_PRELOAD has no way to write a path with these in it
+  case "$frame" in *[\ :]*) ;; *) if [ -f "$frame" ]; then preload="$frame"; fi ;; esac
+  exec 7> "$data/screen"
+  env ${preload:+"LD_PRELOAD=$preload"} FRAME_TITLE="$title" FRAME_APP="$name" \
+    Xwayland -displayfd 7 -geometry "$window" -decorate >/dev/null 2>&1 9>&- &
+  screen_pid=$!
+  exec 7>&-
+  for _ in {1..50}; do
+    number="$(cat "$data/screen")"
+    if [ -n "$number" ]; then break; fi
+    sleep 0.1
+  done
+  if [ -z "$number" ]; then kill "$screen_pid" 2>/dev/null || true; die "the small window could not be opened"; fi
+  export DISPLAY=":$number"
+  unset XAUTHORITY
+  # Otherwise, Wine would open the game on the desktop if somebody closes the window very early
+  unset WAYLAND_DISPLAY
+}
+
 # There is no desktop in that X server, so this does what the game needs of one: it gives the
 # game's window the keyboard and moves it to the middle.
 watch_window() {
@@ -208,6 +245,8 @@ watch_window() {
     top=$(((screen_height - screen_width * game_height / game_width) / 2))
   fi
   while sleep 0.3; do
+    # Somebody closed the window, maybe before the game was there: then end whatever still starts
+    if ! kill -0 "$screen_pid" 2>/dev/null; then "$WINESERVER" -k 2>/dev/null || true; continue; fi
     windows="$(xdotool search --onlyvisible --class "$wmclass" 2>/dev/null)" || continue
     focus="$(xdotool getwindowfocus 2>/dev/null)" || focus=""
     if [ -z "$focus" ] || ! grep -qx "$focus" <<<"$windows"; then
@@ -235,8 +274,8 @@ cmd_play() { # alone | online
   flock -n 9 || die "the game is already open"
   # Nothing of Wine may keep that lock, some of it stays for a while: 9>&-
   wine_settings
-  local screen_pid screen_width screen_height
-  start_screen
+  local screen_pid screen_width="${window%x*}" screen_height="${window#*x}"
+  if [ -n "$window" ]; then start_window; else start_screen; fi
   if [ -n "$screen_pid" ]; then watch_window 9>&- & helpers+=($!); fi
   if [ -x "$cover" ]; then
     "$cover" "$wmclass" - 800 600 ${screen_pid:+alone} >/dev/null 2>&1 9>&- &
@@ -249,23 +288,48 @@ cmd_play() { # alone | online
   if [ -n "$screen_pid" ]; then "$WINESERVER" -k 9>&- || true; kill "$screen_pid" 2>/dev/null || true; fi
 }
 
+# What the app menu starts
+cmd_choose() {
+  local answer="" result=0
+  if command -v zenity >/dev/null; then
+    answer="$(zenity --question --no-wrap --title="$title" --icon="$name" \
+      --text="How do you want to play?" --ok-label="Full Screen" --cancel-label="Cancel" \
+      --extra-button="Small Window" 2>/dev/null)" || result=$?
+    if [ "$answer" = "Small Window" ]; then
+      window="1200x900"
+    elif [ "$result" = 1 ]; then
+      return
+    fi # anything else: full screen, also if the question didn't work
+  fi
+  cmd_play
+}
+
 cmd_menu() {
   [ -z "${LEGACYOFFLAN_PACKAGED:-}" ] || die "the package already added it to the app menu"
   local share="${XDG_DATA_HOME:-$HOME/.local/share}"
   [ -f "$here/icon.png" ] || die "icon.png should be next to this script"
   mkdir -p "$share/applications" "$share/icons/hicolor/256x256/apps" "$data"
   # A copy, so that the menu entry keeps working when the download is deleted.
-  if [ "$here" != "$(cd "$data" && pwd)" ]; then cp -r "$here/$name" "$here/icon.png" "$here/cover.c" "$data/"; fi
+  if [ "$here" != "$(cd "$data" && pwd)" ]; then cp -r "$here/$name" "$here/icon.png" "$here/frame.c" "$here/cover.c" "$data/"; fi
   cp "$here/icon.png" "$share/icons/hicolor/256x256/apps/$name.png"
   cat > "$share/applications/$name.desktop" <<ENTRY
 [Desktop Entry]
 Type=Application
 Name=$title
 Comment=In the beginning, there was flan
-Exec="$data/$name"
+Exec="$data/$name" choose
 Icon=$name
 Categories=Game;
 StartupWMClass=legacy of flan.exe
+Actions=full;window;
+
+[Desktop Action full]
+Name=Play in Full Screen
+Exec="$data/$name" play
+
+[Desktop Action window]
+Name=Play in a Small Window
+Exec="$data/$name" window
 ENTRY
   if command -v update-desktop-database >/dev/null; then update-desktop-database -q "$share/applications" || true; fi
   say "Added to your app menu."
@@ -276,8 +340,14 @@ cmd_status() {
   echo "Wine : $("$WINE" --version 2>/dev/null || echo 'not installed')"
 }
 
-case "${1:-play}" in
-  play) cmd_play alone ;;
+case "${1:-choose}" in
+  choose) cmd_choose ;;
+  play) cmd_play ;;
+  window)
+    window="${2:-1200x900}"
+    [[ "$window" =~ ^[0-9]+x[0-9]+$ ]] || die "the size should look like 1200x900"
+    cmd_play
+    ;;
   install) cmd_install "${2:-}" ;;
   menu) cmd_menu ;;
   status) cmd_status ;;
